@@ -1,0 +1,251 @@
+# 纽约白银 · 每 30 分钟按交易框架分析并推送到微信（PushPlus / Server酱）
+# 用法：powershell -NoProfile -ExecutionPolicy Bypass -File silver_push.ps1 [-DryRun] [-Force]
+#   -DryRun  只生成报告（last_report.md），不推送
+#   -Force   休市时也生成报告
+param([switch]$DryRun,[switch]$Force)
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$Root=Split-Path -Parent $MyInvocation.MyCommand.Path
+$CfgPath=Join-Path $Root 'push_config.json'
+$LogPath=Join-Path $Root 'push_log.txt'
+$ReportPath=Join-Path $Root 'last_report.md'
+$StatePath=Join-Path $Root 'push_state.json'
+function Write-Log($m){Add-Content -Path $LogPath -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss')+'  '+$m) -Encoding UTF8}
+function F3($v){if([double]::IsNaN($v)){'--'}else{([double]$v).ToString('0.000')}}
+function F2($v){if([double]::IsNaN($v)){'--'}else{([double]$v).ToString('0.00')}}
+function F1($v){if([double]::IsNaN($v)){'--'}else{([double]$v).ToString('0.0')}}
+
+try{
+# ---------------- 抓取数据 ----------------
+Add-Type -AssemblyName System.Net.Http
+$g=[Text.Encoding]::GetEncoding(936)
+$http=New-Object System.Net.Http.HttpClient
+$http.Timeout=[TimeSpan]::FromSeconds(60)
+$http.DefaultRequestHeaders.Referrer=[Uri]'https://finance.sina.com.cn/'
+$mk='https://gu.sina.cn/ft/api/jsonp.php/var%20_SI=/GlobalService.getMink?symbol=SI&type='
+$urls=[ordered]@{Q='https://hq.sinajs.cn/list=hf_SI';K15=$mk+'15';K60=$mk+'60';K120=$mk+'120';K240=$mk+'240';KD='https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_SI=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=SI&source=web'}
+$tasks=@{}
+foreach($k in $urls.Keys){$tasks[$k]=$http.GetByteArrayAsync($urls[$k])}
+try{[Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($tasks.Values),150000)|Out-Null}catch{}
+function Get-Text($k){$t=$tasks[$k];if($t.Status -ne 'RanToCompletion'){throw "数据获取失败：$k"};$g.GetString($t.Result)}
+function Get-Bars($k,$keep){
+  $s=Get-Text $k;$a=$s.IndexOf('=(')+2;$e=$s.LastIndexOf(');')
+  $arr=$s.Substring($a,$e-$a)|ConvertFrom-Json
+  if($arr.Count -gt $keep){$arr=$arr[($arr.Count-$keep)..($arr.Count-1)]}
+  $out=New-Object System.Collections.Generic.List[object]
+  foreach($x in $arr){
+    if($k -eq 'KD'){$out.Add([pscustomobject]@{t=[string]$x.date;o=[double]$x.open;h=[double]$x.high;l=[double]$x.low;c=[double]$x.close})}
+    else{$out.Add([pscustomobject]@{t=[string]$x.d;o=[double]$x.o;h=[double]$x.h;l=[double]$x.l;c=[double]$x.c})}
+  }
+  return ,$out
+}
+$qs=Get-Text 'Q';$qs=$qs.Substring($qs.IndexOf('"')+1);$qs=$qs.Substring(0,$qs.IndexOf('"'));$qa=$qs.Split(',')
+$Q=[pscustomobject]@{p=[double]$qa[0];bid=[double]$qa[2];ask=[double]$qa[3];hi=[double]$qa[4];lo=[double]$qa[5];time=$qa[6];ps=[double]$qa[7];open=[double]$qa[8];date=$qa[12]}
+$qt=$Q.date+' '+$Q.time
+$bjNow=[DateTime]::UtcNow.AddHours(8)
+$age=($bjNow-[DateTime]::ParseExact($qt,'yyyy-MM-dd HH:mm:ss',$null)).TotalMinutes
+if($age -gt 60 -and -not $Force){Write-Log ("休市或行情未更新（最新报价 {0}，已 {1:0} 分钟），本次不推送" -f $qt,$age);exit 0}
+
+$all=@{}
+foreach($k in 'K15','K60','K120','K240'){$all[$k]=Get-Bars $k 700}
+$all['KD']=Get-Bars 'KD' 300
+# 只用已收盘的K线（分钟K线时间是结束时间）
+$B=@{}
+foreach($k in 'K15','K60','K120','K240'){$l=New-Object System.Collections.Generic.List[object];foreach($x in $all[$k]){if($x.t -le $qt){$l.Add($x)}};$B[$k]=$l}
+$B['KD']=$all['KD']
+
+# ---------------- 指标 ----------------
+function New-Arr($n){$a=New-Object double[] $n;for($i=0;$i -lt $n;$i++){$a[$i]=[double]::NaN};return ,$a}
+function Get-SMA([double[]]$v,[int]$len){$n=$v.Length;$o=New-Arr $n;$s=0.0;for($i=0;$i -lt $n;$i++){$s+=$v[$i];if($i -ge $len){$s-=$v[$i-$len]};if($i -ge $len-1){$o[$i]=$s/$len}};return ,$o}
+function Get-EMA([double[]]$v,[int]$len){$n=$v.Length;$o=New-Object double[] $n;$k=2.0/($len+1);for($i=0;$i -lt $n;$i++){if($i -eq 0){$o[0]=$v[0]}else{$o[$i]=$v[$i]*$k+$o[$i-1]*(1-$k)}};return ,$o}
+function Get-Ind($b){
+  $n=$b.Count;$c=New-Object double[] $n;for($i=0;$i -lt $n;$i++){$c[$i]=$b[$i].c}
+  $r=@{n=$n;c=$c}
+  foreach($m in 5,10,20,30,60){$r['ma'+$m]=Get-SMA $c $m}
+  $e12=Get-EMA $c 12;$e26=Get-EMA $c 26;$dif=New-Object double[] $n;for($i=0;$i -lt $n;$i++){$dif[$i]=$e12[$i]-$e26[$i]}
+  $dea=Get-EMA $dif 9;$hist=New-Object double[] $n;for($i=0;$i -lt $n;$i++){$hist[$i]=2*($dif[$i]-$dea[$i])}
+  $r.dif=$dif;$r.dea=$dea;$r.hist=$hist
+  $mid=$r.ma20;$up=New-Arr $n;$dn=New-Arr $n;$bw=New-Arr $n
+  for($i=19;$i -lt $n;$i++){$s=0.0;for($j=$i-19;$j -le $i;$j++){$s+=($c[$j]-$mid[$i])*($c[$j]-$mid[$i])};$sd=[Math]::Sqrt($s/20);$up[$i]=$mid[$i]+2*$sd;$dn[$i]=$mid[$i]-2*$sd;$bw[$i]=($up[$i]-$dn[$i])/$mid[$i]*100}
+  $r.up=$up;$r.dn=$dn;$r.bw=$bw
+  $K=New-Object double[] $n;$D=New-Object double[] $n;$kk=50.0;$dd=50.0
+  for($i=0;$i -lt $n;$i++){$hh=-1e9;$ll=1e9;for($j=[Math]::Max(0,$i-8);$j -le $i;$j++){if($b[$j].h -gt $hh){$hh=$b[$j].h};if($b[$j].l -lt $ll){$ll=$b[$j].l}};if($hh -gt $ll){$rsv=($c[$i]-$ll)/($hh-$ll)*100}else{$rsv=50};$kk=(2*$kk+$rsv)/3;$dd=(2*$dd+$kk)/3;$K[$i]=$kk;$D[$i]=$dd}
+  $r.K=$K;$r.D=$D
+  $r6=New-Arr $n;$u=0.0;$a=0.0
+  for($i=1;$i -lt $n;$i++){$dlt=$c[$i]-$c[$i-1];$u=([Math]::Max($dlt,0)+5*$u)/6;$a=([Math]::Abs($dlt)+5*$a)/6;if($a -gt 0){$r6[$i]=$u/$a*100}}
+  $r.r6=$r6
+  return $r
+}
+function Get-Slow($X,$n){if($X.dif[$n] -gt $X.dea[$n] -and $X.c[$n] -gt $X.ma20[$n]){1}elseif($X.dif[$n] -lt $X.dea[$n] -and $X.c[$n] -lt $X.ma20[$n]){-1}else{0}}
+function Get-Fast($X,$n){if($n -lt 1){return 0};$hs=$X.hist[$n]-$X.hist[$n-1];if($hs -gt 0 -and $X.K[$n] -gt $X.D[$n]){1}elseif($hs -lt 0 -and $X.K[$n] -lt $X.D[$n]){-1}else{0}}
+function Find-Idx($b,$t){$lo=0;$hi=$b.Count-1;$r=-1;while($lo -le $hi){$m=[int][Math]::Floor(($lo+$hi)/2);if($b[$m].t -le $t){$r=$m;$lo=$m+1}else{$hi=$m-1}};return $r}
+function DirTxt($d){if($d -gt 0){'多'}elseif($d -lt 0){'空'}else{'中性'}}
+
+$IND=@{};foreach($k in $B.Keys){$IND[$k]=Get-Ind $B[$k]}
+$n15=$B.K15.Count-1;$n60=$B.K60.Count-1;$n120=$B.K120.Count-1;$n240=$B.K240.Count-1;$nD=$B.KD.Count-1
+$P=$Q.p
+
+# ---------------- 1. D 方案共振（15/60 慢 + 2 小时快） ----------------
+function Get-Res($i15){$t=$B.K15[$i15].t;$j=Find-Idx $B.K60 $t;$k=Find-Idx $B.K120 $t;if($j -lt 0 -or $k -lt 1){return 0};$a=Get-Slow $IND.K15 $i15;$b2=Get-Slow $IND.K60 $j;$c2=Get-Fast $IND.K120 $k;if($a -eq $b2 -and $b2 -eq $c2){$a}else{0}}
+$res=Get-Res $n15
+$since=$n15;while($since -gt $n15-96 -and (Get-Res ($since-1)) -eq $res){$since--}
+$s15=Get-Slow $IND.K15 $n15;$s60=Get-Slow $IND.K60 $n60;$f120=Get-Fast $IND.K120 $n120
+if($res -ne 0){$resTxt=("{0}头共振中（{1} 起，当时 {2}）" -f (DirTxt $res),$B.K15[$since].t.Substring(5,11),(F3 $B.K15[$since].c))}
+else{$sum=$s15+$s60+$f120;if($sum -ge 2){$resTxt='无共振，偏多差一个周期'}elseif($sum -le -2){$resTxt='无共振，偏空差一个周期'}else{$resTxt='无共振，周期分歧'}}
+
+# ---------------- 2. 找大势（日线 / 240） ----------------
+$DY=$IND.KD;$dp=$DY.c[$nD]
+$dTrend=if($DY.ma30[$nD] -lt $DY.ma60[$nD] -and $dp -lt $DY.ma60[$nD]){'中长期空头排列（MA30<MA60）'}elseif($DY.ma30[$nD] -gt $DY.ma60[$nD] -and $dp -gt $DY.ma30[$nD]){'中长期多头排列'}else{'中长期均线交织'}
+$dShort=if($dp -gt $DY.ma5[$nD] -and $dp -gt $DY.ma10[$nD] -and $dp -gt $DY.ma20[$nD]){'短期站上 MA5/10/20'}elseif($dp -lt $DY.ma5[$nD] -and $dp -lt $DY.ma10[$nD] -and $dp -lt $DY.ma20[$nD]){'短期跌破 MA5/10/20'}else{'短期均线缠绕'}
+$h=$IND.K240;$hp=$h.c[$n240]
+$h240=if($hp -gt $h.ma20[$n240] -and $hp -gt $h.ma60[$n240]){'偏多（价格在 MA20/MA60 之上）'}elseif($hp -lt $h.ma20[$n240] -and $hp -lt $h.ma60[$n240]){'偏空（价格在 MA20/MA60 之下）'}else{'整理'}
+$h240m=if($h.dif[$n240] -gt $h.dea[$n240]){'MACD 金叉'}else{'MACD 死叉'}
+if($h.hist[$n240] -gt $h.hist[$n240-1]){$h240m+='，柱子向多'}else{$h240m+='，柱子向空'}
+
+# ---------------- 3. 道氏结构（15 分钟，2 美元波段） ----------------
+function Get-Zigzag($b,[double]$th){
+  $piv=New-Object System.Collections.Generic.List[object];$dz=0;$hiI=0;$loI=0;$ext=0
+  for($i=1;$i -lt $b.Count;$i++){
+    if($dz -eq 0){if($b[$i].h -gt $b[$hiI].h){$hiI=$i};if($b[$i].l -lt $b[$loI].l){$loI=$i}
+      if($b[$hiI].h-$b[$loI].l -ge $th){if($hiI -gt $loI){$piv.Add([pscustomobject]@{i=$loI;p=$b[$loI].l;type='L'});$dz=1;$ext=$hiI}else{$piv.Add([pscustomobject]@{i=$hiI;p=$b[$hiI].h;type='H'});$dz=-1;$ext=$loI}};continue}
+    if($dz -eq 1){if($b[$i].h -ge $b[$ext].h){$ext=$i};if($b[$ext].h-$b[$i].l -ge $th){$piv.Add([pscustomobject]@{i=$ext;p=$b[$ext].h;type='H'});$dz=-1;$e2=$i;for($j=$ext+1;$j -le $i;$j++){if($b[$j].l -le $b[$e2].l){$e2=$j}};$ext=$e2}}
+    else{if($b[$i].l -le $b[$ext].l){$ext=$i};if($b[$i].h-$b[$ext].l -ge $th){$piv.Add([pscustomobject]@{i=$ext;p=$b[$ext].l;type='L'});$dz=1;$e2=$i;for($j=$ext+1;$j -le $i;$j++){if($b[$j].h -ge $b[$e2].h){$e2=$j}};$ext=$e2}}
+  }
+  return [pscustomobject]@{piv=$piv;ext=$ext;dz=$dz}
+}
+$z2=Get-Zigzag $B.K15 2.0
+$lows=@($z2.piv|Where-Object{$_.type -eq 'L'}|Select-Object -Last 3);$highs=@($z2.piv|Where-Object{$_.type -eq 'H'}|Select-Object -Last 3)
+# 当前还没被 2 美元反向波动确认的最新高点/低点，也计入结构（标“未确认”）
+$prov=$null
+if($z2.dz -eq -1){$prov=[pscustomobject]@{i=$z2.ext;p=$B.K15[$z2.ext].l;type='L'};$lows=@($lows|Select-Object -Last 2)+$prov}
+elseif($z2.dz -eq 1){$prov=[pscustomobject]@{i=$z2.ext;p=$B.K15[$z2.ext].h;type='H'};$highs=@($highs|Select-Object -Last 2)+$prov}
+function PivTxt($arr){($arr|ForEach-Object{if($prov -and $_.i -eq $prov.i){(F3 $_.p)+'（未确认）'}else{F3 $_.p}}) -join ' → '}
+$lowTxt=PivTxt $lows;$highTxt=PivTxt $highs
+$lowUp=($lows.Count -ge 2 -and $lows[-1].p -gt $lows[-2].p);$highUp=($highs.Count -ge 2 -and $highs[-1].p -gt $highs[-2].p)
+$dow=if($lowUp -and $highUp){'高低点同步抬高，上升结构'}elseif(-not $lowUp -and -not $highUp){'高低点同步降低，下降结构'}elseif($lowUp){'低点抬高、高点受压，收敛整理'}else{'高点抬高、低点下移，扩散震荡'}
+$lastLow=if($lows.Count){$lows[-1].p}else{[double]::NaN};$lastHigh=if($highs.Count){$highs[-1].p}else{[double]::NaN}
+# 最近一段 2 美元波段的斐波那契
+$fib=@()
+if($z2.piv.Count -ge 2){$pa=$z2.piv[$z2.piv.Count-2];$pb=$z2.piv[$z2.piv.Count-1];$rng=$pb.p-$pa.p
+  foreach($r in 0.382,0.5,0.618){$fib+=[pscustomobject]@{p=$pb.p-$rng*$r;lab=('斐波那契 {0}%（{1}→{2}）' -f ($r*100),(F2 $pa.p),(F2 $pb.p))}}}
+
+# ---------------- 4. 支撑 / 压力（前高前低、顶底转换、均线、布林、斐波那契、整数关口） ----------------
+$lv=New-Object System.Collections.Generic.List[object]
+$z1=Get-Zigzag $B.K15 1.0
+foreach($pv in @($z1.piv|Select-Object -Last 14)){
+  $dt=$B.K15[$pv.i].t.Substring(5,5)
+  if($pv.type -eq 'H'){if($pv.p -lt $P){$lab="顶底转换（$dt 前高→支撑）"}else{$lab="$dt 前高"}}
+  else{if($pv.p -gt $P){$lab="底顶转换（$dt 前低→压力）"}else{$lab="$dt 前低"}}
+  $lv.Add([pscustomobject]@{p=$pv.p;lab=$lab})}
+foreach($f in $fib){$lv.Add($f)}
+$lv.Add([pscustomobject]@{p=$Q.hi;lab='今日最高'});$lv.Add([pscustomobject]@{p=$Q.lo;lab='今日最低'})
+$lv.Add([pscustomobject]@{p=$IND.K120.up[$n120];lab='2小时布林上轨'});$lv.Add([pscustomobject]@{p=$IND.K120.ma20[$n120];lab='2小时布林中轨'});$lv.Add([pscustomobject]@{p=$IND.K120.dn[$n120];lab='2小时布林下轨'})
+$lv.Add([pscustomobject]@{p=$IND.K240.up[$n240];lab='240分布林上轨'});$lv.Add([pscustomobject]@{p=$IND.K240.dn[$n240];lab='240分布林下轨'})
+$lv.Add([pscustomobject]@{p=$IND.K60.ma20[$n60];lab='60分MA20'});$lv.Add([pscustomobject]@{p=$IND.K240.ma20[$n240];lab='240分MA20'})
+$lv.Add([pscustomobject]@{p=$DY.ma20[$nD];lab='日线MA20'});$lv.Add([pscustomobject]@{p=$DY.ma30[$nD];lab='日线MA30'})
+for($x=[Math]::Floor($P)-2;$x -le [Math]::Ceiling($P)+2;$x++){$lv.Add([pscustomobject]@{p=[double]$x;lab='整数关口'})}
+function Merge-Levels($arr,[bool]$desc){
+  $s=if($desc){@($arr|Sort-Object p -Descending)}else{@($arr|Sort-Object p)}
+  $out=New-Object System.Collections.Generic.List[object]
+  foreach($x in $s){if($out.Count -and [Math]::Abs($out[$out.Count-1].p-$x.p) -le 0.12){$o=$out[$out.Count-1];if($o.labs -notcontains $x.lab){$o.labs+=$x.lab};$o.lo=[Math]::Min($o.lo,$x.p);$o.hi=[Math]::Max($o.hi,$x.p)}else{$out.Add([pscustomobject]@{p=$x.p;lo=$x.p;hi=$x.p;labs=@($x.lab)})}}
+  return ,$out
+}
+$sup=Merge-Levels @($lv|Where-Object{$_.p -lt $P-0.03 -and -not [double]::IsNaN($_.p)}) $true
+$resi=Merge-Levels @($lv|Where-Object{$_.p -gt $P+0.03 -and -not [double]::IsNaN($_.p)}) $false
+function Zone($z){if($z.hi-$z.lo -ge 0.01){(F2 $z.lo)+'–'+(F2 $z.hi)}else{F2 $z.p}}
+
+# ---------------- 5. 均值回归 / 15 分钟收口 ----------------
+function Get-PB($Ix,$i){($Ix.c[$i]-$Ix.dn[$i])/($Ix.up[$i]-$Ix.dn[$i])*100}
+function Get-Dev($Ix,$i){($Ix.c[$i]-$Ix.ma20[$i])/$Ix.ma20[$i]*100}
+$pb15=Get-PB $IND.K15 $n15;$pb60=Get-PB $IND.K60 $n60;$dev15=Get-Dev $IND.K15 $n15;$dev60=Get-Dev $IND.K60 $n60
+$mr=@()
+if($pb15 -gt 100 -or $dev15 -gt 0.8){$mr+='15分向上乖离过大'};if($pb15 -lt 0 -or $dev15 -lt -0.8){$mr+='15分向下乖离过大'}
+if($pb60 -gt 100 -or $dev60 -gt 1.5){$mr+='60分向上乖离过大'};if($pb60 -lt 0 -or $dev60 -lt -1.5){$mr+='60分向下乖离过大'}
+$mrTxt=if($mr.Count){($mr -join '、')+'，有回归中轨的需求，不宜追'}else{'各周期离中轨不远，均值回归不是主导力量'}
+$bwNow=$IND.K15.bw[$n15];$bwHist=@();for($i=[Math]::Max(0,$n15-119);$i -le $n15;$i++){if(-not [double]::IsNaN($IND.K15.bw[$i])){$bwHist+=$IND.K15.bw[$i]}}
+$bwRank=@($bwHist|Where-Object{$_ -lt $bwNow}).Count/[Math]::Max(1,$bwHist.Count)
+$sq=if($bwRank -le 0.15){("15分布林极度收口（带宽 {0}%，近120根最窄 {1:0}%），上轨 {2} / 下轨 {3}，等破局K线" -f (F2 $bwNow),($bwRank*100),(F3 $IND.K15.up[$n15]),(F3 $IND.K15.dn[$n15]))}else{("15分布林带宽 {0}%（近120根分位 {1:0}%），未收口" -f (F2 $bwNow),($bwRank*100))}
+
+# ---------------- 6. 盈亏比 ≥ 2 ----------------
+# 止损放在结构高低点之外（道氏），目标看下一个“强”价位区（≥2 个来源叠加，或前高前低/顶底转换），且距离至少 0.5
+$allz=Merge-Levels @($lv|Where-Object{-not [double]::IsNaN($_.p)}) $false
+function Test-Strong($z){($z.labs.Count -ge 2) -or (($z.labs -join ' ') -match '前高|前低|顶底|底顶')}
+function Get-TgtUp($x){foreach($z in $allz){if($z.lo -ge $x+0.5 -and (Test-Strong $z)){return $z}};return $null}
+function Get-TgtDn($x){for($i=$allz.Count-1;$i -ge 0;$i--){$z=$allz[$i];if($z.hi -le $x-0.5 -and (Test-Strong $z)){return $z}};return $null}
+function Get-StopLong($x){$c=@($z2.piv|Where-Object{$_.type -eq 'L'})+@($prov|Where-Object{$_ -and $_.type -eq 'L'});foreach($pv in @($c|Sort-Object p -Descending)){if($pv.p -le $x-0.3){return $pv.p-0.05}};return [double]::NaN}
+function Get-StopShort($x){$c=@($z2.piv|Where-Object{$_.type -eq 'H'})+@($prov|Where-Object{$_ -and $_.type -eq 'H'});foreach($pv in @($c|Sort-Object p)){if($pv.p -ge $x+0.3){return $pv.p+0.05}};return [double]::NaN}
+function Get-RR($dir,$entry,$name){
+  if($dir -gt 0){$st=Get-StopLong $entry;$tz=Get-TgtUp $entry;if(-not $tz -or [double]::IsNaN($st)){return $null};$tg=$tz.lo;$ratio=($tg-$entry)/($entry-$st)}
+  else{$st=Get-StopShort $entry;$tz=Get-TgtDn $entry;if(-not $tz -or [double]::IsNaN($st)){return $null};$tg=$tz.hi;$ratio=($entry-$tg)/($st-$entry)}
+  $mark=if($ratio -ge 2){'✅'}else{'❌'}
+  return ("{0}：进场 {1} · 止损 {2} · 目标 {3}（{4}）· 盈亏比 {5} {6}" -f $name,(F2 $entry),(F2 $st),(F2 $tg),(($tz.labs|Select-Object -First 2) -join '、'),(F1 $ratio),$mark)
+}
+$rr=@()
+$rr+=Get-RR 1 $P '现价做多'
+$rr+=Get-RR (-1) $P '现价做空'
+$sk=@($sup|Select-Object -First 3|Where-Object{Test-Strong $_}|Select-Object -First 1)
+if($sk.Count){$rr+=Get-RR 1 $sk[0].hi ('回踩 '+(Zone $sk[0])+' 做多')}
+$rk=@($resi|Select-Object -First 3|Where-Object{Test-Strong $_}|Select-Object -First 1)
+if($rk.Count){$rr+=Get-RR (-1) $rk[0].lo ('反弹到 '+(Zone $rk[0])+' 做空')}
+$rr=@($rr|Where-Object{$_})
+
+# ---------------- 报告 ----------------
+$chg=$P-$Q.ps;$pct=$chg/$Q.ps*100
+$state=$null;if(Test-Path $StatePath){try{$state=Get-Content $StatePath -Raw -Encoding UTF8|ConvertFrom-Json}catch{}}
+$isNew=($res -ne 0 -and ($null -eq $state -or [int]$state.res -ne $res))
+$tag=if($isNew){'【新共振】'}else{''}
+$title=("{0}白银 {1} {2}{3}% | {4}" -f $tag,(F3 $P),$(if($chg -ge 0){'+'}else{''}),(F2 $pct),$resTxt)
+$sb=New-Object System.Text.StringBuilder
+function L($s){[void]$sb.AppendLine($s)}
+L ("**纽约白银 {0}**（{1} {2}%）  " -f (F3 $P),$(if($chg -ge 0){'+'+(F3 $chg)}else{F3 $chg}),(F2 $pct))
+L ("北京时间 {0} · 今日 {1}–{2} · 昨结 {3}" -f $qt.Substring(5,11),(F3 $Q.lo),(F3 $Q.hi),(F3 $Q.ps))
+L ''
+L '**① 周期共振（15/60 慢 + 2小时快）**'
+L ("- {0}" -f $resTxt)
+L ("- 15分 {0} · 60分 {1} · 2小时 {2}" -f (DirTxt $s15),(DirTxt $s60),(DirTxt $f120))
+L ''
+L '**② 大势**'
+L ("- 日线：{0}；{1}；MACD {2}" -f $dTrend,$dShort,$(if($DY.dif[$nD] -ge 0){'在零轴上方'}else{'在零轴下方'}))
+L ("- 240分：{0}；{1}" -f $h240,$h240m)
+L ''
+L '**③ 道氏结构（2美元波段）**'
+L ("- 低点：{0}；高点：{1}" -f $lowTxt,$highTxt)
+L ("- {0}。多头结构底线 {1}" -f $dow,(F3 $lastLow))
+L ''
+L '**④ 压力 / 支撑**'
+for($i=[Math]::Min(2,$resi.Count-1);$i -ge 0;$i--){L ("- 压{0} {1}：{2}" -f ($i+1),(Zone $resi[$i]),(($resi[$i].labs|Select-Object -First 3) -join '、'))}
+L ("- **现价 {0}**" -f (F3 $P))
+for($i=0;$i -lt [Math]::Min(3,$sup.Count);$i++){L ("- 撑{0} {1}：{2}" -f ($i+1),(Zone $sup[$i]),(($sup[$i].labs|Select-Object -First 3) -join '、'))}
+L ''
+L '**⑤ 均值回归 / 变盘**'
+L ("- {0}（15分%B {1:0}，60分%B {2:0}）" -f $mrTxt,$pb15,$pb60)
+L ("- {0}" -f $sq)
+L ''
+L '**⑥ 盈亏比 ≥ 2 检查**'
+foreach($x in $rr){L ("- {0}" -f $x)}
+if(-not @($rr|Where-Object{$_ -match '✅'}).Count){L '- 当前没有满足 2 倍盈亏比的位置，按规则观望'}
+L ''
+L '_规则自动生成的技术描述，不构成投资建议。_'
+$body=$sb.ToString()
+[IO.File]::WriteAllText($ReportPath,"# $title`r`n`r`n$body",[Text.UTF8Encoding]::new($true))
+@{res=$res;time=$qt}|ConvertTo-Json|Set-Content -Path $StatePath -Encoding UTF8
+
+# ---------------- 推送 ----------------
+if($DryRun){Write-Log "DryRun：已生成报告 $title";Write-Output $title;Write-Output $body;exit 0}
+if($env:PUSHPLUS_TOKEN -or $env:SERVERCHAN_SENDKEY){
+  $cfg=[pscustomobject]@{pushplus_token=$env:PUSHPLUS_TOKEN;serverchan_sendkey=$env:SERVERCHAN_SENDKEY}
+}else{
+  if(-not (Test-Path $CfgPath)){Write-Log '缺少 push_config.json，未推送';exit 1}
+  $cfg=Get-Content $CfgPath -Raw -Encoding UTF8|ConvertFrom-Json
+}
+$sent=$false
+if($cfg.pushplus_token){
+  $json=@{token=$cfg.pushplus_token;title=$title;content=$body;template='markdown'}|ConvertTo-Json -Compress
+  $r=Invoke-RestMethod -Uri 'https://www.pushplus.plus/send' -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 30
+  Write-Log ("PushPlus：code={0} msg={1} | {2}" -f $r.code,$r.msg,$title);$sent=$true}
+if($cfg.serverchan_sendkey){
+  $form="title="+[Uri]::EscapeDataString($title)+"&desp="+[Uri]::EscapeDataString($body)
+  $r=Invoke-RestMethod -Uri ("https://sctapi.ftqq.com/{0}.send" -f $cfg.serverchan_sendkey) -Method Post -ContentType 'application/x-www-form-urlencoded; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($form)) -TimeoutSec 30
+  Write-Log ("Server酱：code={0} | {1}" -f $r.code,$title);$sent=$true}
+if(-not $sent){Write-Log 'push_config.json 里没有填写令牌，未推送'}
+}catch{Write-Log ('出错：'+$_.Exception.Message+' @ 行 '+$_.InvocationInfo.ScriptLineNumber);exit 1}

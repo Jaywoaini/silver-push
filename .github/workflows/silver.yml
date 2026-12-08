@@ -25,6 +25,8 @@ jobs:
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
         run: |
+          $t=[IO.File]::ReadAllText("$PWD\silver_push.ps1",[Text.Encoding]::UTF8)
+          [IO.File]::WriteAllText("$PWD\silver_push.ps1",$t,(New-Object Text.UTF8Encoding $true))
           powershell -NoProfile -ExecutionPolicy Bypass -File .\silver_push.ps1
           Get-Content .\push_log.txt -Encoding UTF8 -ErrorAction SilentlyContinue
 

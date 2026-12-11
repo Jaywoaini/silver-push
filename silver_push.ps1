@@ -1,4 +1,4 @@
-﻿# 纽约白银 · 每 30 分钟按交易框架分析并推送到微信（PushPlus / Server酱）
+# 纽约白银 · 每 30 分钟按交易框架分析并推送到微信（PushPlus / Server酱）
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File silver_push.ps1 [-DryRun] [-Force]
 #   -DryRun  只生成报告（last_report.md），不推送
 #   -Force   休市时也生成报告
@@ -23,7 +23,7 @@ $http=New-Object System.Net.Http.HttpClient
 $http.Timeout=[TimeSpan]::FromSeconds(60)
 $http.DefaultRequestHeaders.Referrer=[Uri]'https://finance.sina.com.cn/'
 $mk='https://gu.sina.cn/ft/api/jsonp.php/var%20_SI=/GlobalService.getMink?symbol=SI&type='
-$urls=[ordered]@{Q='https://hq.sinajs.cn/list=hf_SI';K15=$mk+'15';K60=$mk+'60';K120=$mk+'120';K240=$mk+'240';KD='https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_SI=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=SI&source=web'}
+$urls=[ordered]@{Q='https://hq.sinajs.cn/list=hf_SI';K15=$mk+'15';K30=$mk+'30';K60=$mk+'60';K120=$mk+'120';K240=$mk+'240';KD='https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_SI=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=SI&source=web'}
 $tasks=@{}
 foreach($k in $urls.Keys){$tasks[$k]=$http.GetByteArrayAsync($urls[$k])}
 try{[Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($tasks.Values),150000)|Out-Null}catch{}
@@ -47,11 +47,11 @@ $age=($bjNow-[DateTime]::ParseExact($qt,'yyyy-MM-dd HH:mm:ss',$null)).TotalMinut
 if($age -gt 60 -and -not $Force){Write-Log ("休市或行情未更新（最新报价 {0}，已 {1:0} 分钟），本次不推送" -f $qt,$age);exit 0}
 
 $all=@{}
-foreach($k in 'K15','K60','K120','K240'){$all[$k]=Get-Bars $k 700}
+foreach($k in 'K15','K30','K60','K120','K240'){$all[$k]=Get-Bars $k 700}
 $all['KD']=Get-Bars 'KD' 300
 # 只用已收盘的K线（分钟K线时间是结束时间）
 $B=@{}
-foreach($k in 'K15','K60','K120','K240'){$l=New-Object System.Collections.Generic.List[object];foreach($x in $all[$k]){if($x.t -le $qt){$l.Add($x)}};$B[$k]=$l}
+foreach($k in 'K15','K30','K60','K120','K240'){$l=New-Object System.Collections.Generic.List[object];foreach($x in $all[$k]){if($x.t -le $qt){$l.Add($x)}};$B[$k]=$l}
 $B['KD']=$all['KD']
 
 # ---------------- 指标 ----------------
@@ -82,7 +82,7 @@ function Find-Idx($b,$t){$lo=0;$hi=$b.Count-1;$r=-1;while($lo -le $hi){$m=[int][
 function DirTxt($d){if($d -gt 0){'多'}elseif($d -lt 0){'空'}else{'中性'}}
 
 $IND=@{};foreach($k in $B.Keys){$IND[$k]=Get-Ind $B[$k]}
-$n15=$B.K15.Count-1;$n60=$B.K60.Count-1;$n120=$B.K120.Count-1;$n240=$B.K240.Count-1;$nD=$B.KD.Count-1
+$n15=$B.K15.Count-1;$n30=$B.K30.Count-1;$n60=$B.K60.Count-1;$n120=$B.K120.Count-1;$n240=$B.K240.Count-1;$nD=$B.KD.Count-1
 $P=$Q.p
 
 # ---------------- 1. D 方案共振（15/60 慢 + 2 小时快） ----------------
@@ -92,6 +92,24 @@ $since=$n15;while($since -gt $n15-96 -and (Get-Res ($since-1)) -eq $res){$since-
 $s15=Get-Slow $IND.K15 $n15;$s60=Get-Slow $IND.K60 $n60;$f120=Get-Fast $IND.K120 $n120
 if($res -ne 0){$resTxt=("{0}头共振中（{1} 起，当时 {2}）" -f (DirTxt $res),$B.K15[$since].t.Substring(5,11),(F3 $B.K15[$since].c))}
 else{$sum=$s15+$s60+$f120;if($sum -ge 2){$resTxt='无共振，偏多差一个周期'}elseif($sum -le -2){$resTxt='无共振，偏空差一个周期'}else{$resTxt='无共振，周期分歧'}}
+# ---------------- 1b. 大周期共振（60/2小时/4小时 趋势判断）+ 小周期反弹入场 ----------------
+function Get-Big($t){$j=Find-Idx $B.K60 $t;$k=Find-Idx $B.K120 $t;$m=Find-Idx $B.K240 $t;if($j -lt 0 -or $k -lt 0 -or $m -lt 0){return 0};$a=Get-Slow $IND.K60 $j;$b2=Get-Slow $IND.K120 $k;$c2=Get-Slow $IND.K240 $m;if($a -ne 0 -and $a -eq $b2 -and $b2 -eq $c2){$a}else{0}}
+function Get-Reb($i15,$bd){$j=Find-Idx $B.K30 $B.K15[$i15].t;((Get-Slow $IND.K15 $i15) -eq -$bd) -or ($j -ge 0 -and (Get-Slow $IND.K30 $j) -eq -$bd)}
+$big=Get-Big $B.K15[$n15].t
+$s30=Get-Slow $IND.K30 $n30
+$g60=Get-Slow $IND.K60 $n60;$g120=Get-Slow $IND.K120 $n120;$g240=Get-Slow $IND.K240 $n240
+$bigSince=$n15;while($bigSince -gt $n15-192 -and (Get-Big $B.K15[$bigSince-1].t) -eq $big){$bigSince--}
+# 入场信号：大周期同向，之前 8 根 15 分里出现过逆向反弹（15 或 30 分趋势判断反向），本根 15 分拐点判断重新转回大周期方向
+$PS=$null
+for($i=$n15-7;$i -le $n15;$i++){$bd=Get-Big $B.K15[$i].t;if($bd -eq 0){continue}
+  if((Get-Fast $IND.K15 $i) -ne $bd -or (Get-Fast $IND.K15 ($i-1)) -eq $bd){continue}
+  $rb=$false;for($qq=$i-8;$qq -lt $i;$qq++){if((Get-Big $B.K15[$qq].t) -eq $bd -and (Get-Reb $qq $bd)){$rb=$true;break}};if(-not $rb){continue}
+  $ext=$B.K15[$i].c;for($qq=$i-12;$qq -le $i;$qq++){if($bd -lt 0){$ext=[Math]::Max($ext,$B.K15[$qq].h)}else{$ext=[Math]::Min($ext,$B.K15[$qq].l)}}
+  $en=$B.K15[$i].c;$rsk=[Math]::Max(0.15,[Math]::Abs($en-($ext-$bd*0.05)))
+  $PS=[pscustomobject]@{dir=$bd;t=$B.K15[$i].t;en=$en;stop=$en-$bd*$rsk;tg=$en+$bd*2*$rsk;ext=$ext}}
+$rebNow=($big -ne 0) -and (Get-Reb $n15 $big)
+if($big -ne 0){$bigTxt=("{0}头大周期共振（60分、2小时、4小时同为{0}，{1} 起）" -f (DirTxt $big),$B.K15[$bigSince].t.Substring(5,11))}
+else{$bigTxt=("大周期未共振（60分 {0} · 2小时 {1} · 4小时 {2}）" -f (DirTxt $g60),(DirTxt $g120),(DirTxt $g240))}
 
 # ---------------- 2. 找大势（日线 / 240） ----------------
 $DY=$IND.KD;$dp=$DY.c[$nD]
@@ -248,7 +266,11 @@ $rr=@($rr|Where-Object{$_})
 $chg=$P-$Q.ps;$pct=$chg/$Q.ps*100
 $state=$null;if(Test-Path $StatePath){try{$state=Get-Content $StatePath -Raw -Encoding UTF8|ConvertFrom-Json}catch{}}
 $isNew=($res -ne 0 -and ($null -eq $state -or [int]$state.res -ne $res))
-$tag=if($isNew){'【新共振】'}else{''}
+$isNewBig=($big -ne 0 -and ($null -eq $state -or [int]$state.big -ne $big));$isNewPS=($PS -and ($null -eq $state -or [string]$state.psig -ne $PS.t))
+$tag=''
+if($isNewPS){$tag+=$(if($PS.dir -lt 0){'【顺势做空信号】'}else{'【顺势做多信号】'})}
+if($isNewBig){$tag+=$(if($big -lt 0){'【大周期共振·空】'}else{'【大周期共振·多】'})}
+if($isNew){$tag+='【新共振】'}
 $title=("{0}白银 {1} {2}{3}% | {4}" -f $tag,(F3 $P),$(if($chg -ge 0){'+'}else{''}),(F2 $pct),$resTxt)
 $sb=New-Object System.Text.StringBuilder
 function L($s){[void]$sb.AppendLine($s)}
@@ -258,6 +280,17 @@ L ''
 L '**① 周期共振（15/60 看趋势 + 2小时看拐点）**'
 L ("- {0}" -f $resTxt)
 L ("- 15分 {0} · 60分 {1} · 2小时 {2}" -f (DirTxt $s15),(DirTxt $s60),(DirTxt $f120))
+L ''
+L '**①b 大周期共振 + 小周期反弹（60分/2小时/4小时定方向，15/30分找入场）**'
+L ("- {0}" -f $bigTxt)
+if($big -ne 0){$wd=if($big -lt 0){'反弹'}else{'回调'};$ed=if($big -lt 0){'空'}else{'多'}
+  if($PS){}elseif($rebNow){L ("- 15分 {0} · 30分 {1}：小周期正在逆向{2}，是顺大周期做{3}的准备阶段。等 15 分拐点判断转{3}再进场，别提前" -f (DirTxt $s15),(DirTxt $s30),$wd,$ed)}
+  else{L ("- 15分 {0} · 30分 {1}：小周期与大周期同向，不追，等下一次{2}" -f (DirTxt $s15),(DirTxt $s30),$wd)}}
+if($PS){$sn=if($PS.dir -lt 0){'做空'}else{'做多'};$ex=if($PS.dir -lt 0){'反弹高点'}else{'回调低点'}
+  L ("- **顺势{0}信号**（{1}，15 分拐点转回大周期方向）：进场 {2} · 止损 {3}（{4} {5} 外）· 2 倍目标 {6}" -f $sn,$PS.t.Substring(5,11),(F3 $PS.en),(F3 $PS.stop),$ex,(F3 $PS.ext),(F3 $PS.tg))
+  $pz=if($PS.dir -lt 0){Get-TgtDn $PS.en}else{Get-TgtUp $PS.en};if($pz){L ("- 途中最近的强支撑/压力：{0}（{1}），到这里先减仓" -f (Zone $pz),(($pz.labs|Select-Object -First 2) -join '、'))}
+  if([Math]::Abs($P-$PS.en) -gt [Math]::Abs($PS.en-$PS.stop)){L '- 现价已离进场点超过 1 倍止损距离，别追，等下一次'}}
+L '- 回测 11/27–12/11：21 次信号，按 2 倍盈亏比 8 胜 13 负（胜率 38%，打平要 33%），略有优势；样本只有两周，配合 ④ 压力位和 ⑦ 订单块使用'
 L ''
 L '**② 大势**'
 L ("- 日线：{0}；{1}；MACD {2}" -f $dTrend,$dShort,$(if($DY.dif[$nD] -ge 0){'在零轴上方'}else{'在零轴下方'}))
@@ -305,7 +338,7 @@ L ''
 L '_规则自动生成的技术描述，不构成投资建议。_'
 $body=$sb.ToString()
 [IO.File]::WriteAllText($ReportPath,"# $title`r`n`r`n$body",[Text.UTF8Encoding]::new($true))
-@{res=$res;time=$qt}|ConvertTo-Json|Set-Content -Path $StatePath -Encoding UTF8
+@{res=$res;time=$qt;big=$big;psig=$(if($PS){$PS.t}elseif($state){[string]$state.psig}else{''})}|ConvertTo-Json|Set-Content -Path $StatePath -Encoding UTF8
 
 # ---------------- 推送 ----------------
 if($DryRun){Write-Log "DryRun：已生成报告 $title";Write-Output $title;Write-Output $body;exit 0}

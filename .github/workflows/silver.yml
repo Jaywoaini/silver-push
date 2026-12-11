@@ -8,31 +8,52 @@ on:
 jobs:
   push:
     runs-on: windows-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
 
-      - name: 读取上次共振状态
+      - name: 读取上次共振状态（白银、原油各一份）
         uses: actions/cache/restore@v4
         with:
-          path: push_state.json
-          key: silver-state-${{ github.run_id }}
-          restore-keys: silver-state-
+          path: |
+            push_state.json
+            push_state_OIL.json
+          key: market-state-${{ github.run_id }}
+          restore-keys: |
+            market-state-
+            silver-state-
 
-      - name: 分析并推送
+      - name: 准备脚本
+        shell: powershell
+        run: |
+          $t=[IO.File]::ReadAllText("$PWD\silver_push.ps1",[Text.Encoding]::UTF8)
+          [IO.File]::WriteAllText("$PWD\silver_push.ps1",$t,(New-Object Text.UTF8Encoding $true))
+
+      - name: 白银：分析并推送
+        if: always()
         shell: powershell
         env:
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
         run: |
-          $t=[IO.File]::ReadAllText("$PWD\silver_push.ps1",[Text.Encoding]::UTF8)
-          [IO.File]::WriteAllText("$PWD\silver_push.ps1",$t,(New-Object Text.UTF8Encoding $true))
-          powershell -NoProfile -ExecutionPolicy Bypass -File .\silver_push.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\silver_push.ps1 -Sym SI
           Get-Content .\push_log.txt -Encoding UTF8 -ErrorAction SilentlyContinue
+
+      - name: 原油：分析并推送
+        if: always()
+        shell: powershell
+        env:
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\silver_push.ps1 -Sym OIL
+          Get-Content .\push_log_OIL.txt -Encoding UTF8 -ErrorAction SilentlyContinue
 
       - name: 保存共振状态
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: push_state.json
-          key: silver-state-${{ github.run_id }}
+          path: |
+            push_state.json
+            push_state_OIL.json
+          key: market-state-${{ github.run_id }}

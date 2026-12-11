@@ -95,6 +95,15 @@ else{$sum=$s15+$s60+$f120;if($sum -ge 2){$resTxt='无共振，偏多差一个周
 # ---------------- 1b. 大周期共振（60/2小时/4小时 趋势判断）+ 小周期反弹入场 ----------------
 function Get-Big($t){$j=Find-Idx $B.K60 $t;$k=Find-Idx $B.K120 $t;$m=Find-Idx $B.K240 $t;if($j -lt 0 -or $k -lt 0 -or $m -lt 0){return 0};$a=Get-Slow $IND.K60 $j;$b2=Get-Slow $IND.K120 $k;$c2=Get-Slow $IND.K240 $m;if($a -ne 0 -and $a -eq $b2 -and $b2 -eq $c2){$a}else{0}}
 function Get-Reb($i15,$bd){$j=Find-Idx $B.K30 $B.K15[$i15].t;((Get-Slow $IND.K15 $i15) -eq -$bd) -or ($j -ge 0 -and (Get-Slow $IND.K30 $j) -eq -$bd)}
+function Get-SqR($i){$X=$IND.K15;$c=0;$m=0;for($j=[Math]::Max(0,$i-119);$j -le $i;$j++){if(-not [double]::IsNaN($X.bw[$j])){$m++;if($X.bw[$j] -lt $X.bw[$i]){$c++}}};$c/[Math]::Max(1,$m)}
+# 收口突破：前一根 15 分带宽处于近 120 根最窄 15%，本根实体占 60% 以上的大K线收在前一根布林上轨之上（或下轨之下）
+$SQB=$null
+for($i=$n15-7;$i -le $n15;$i++){if((Get-SqR ($i-1)) -gt 0.15){continue};$b0=$B.K15[$i];$rg=$b0.h-$b0.l;if($rg -le 0){continue};$sd=0
+  if($b0.c -gt $IND.K15.up[$i-1] -and ($b0.c-$b0.o) -ge 0.6*$rg){$sd=1}elseif($b0.c -lt $IND.K15.dn[$i-1] -and ($b0.o-$b0.c) -ge 0.6*$rg){$sd=-1};if($sd -eq 0){continue}
+  $bh=-1e9;$bl=1e9;for($j=$i-12;$j -lt $i;$j++){$bh=[Math]::Max($bh,$B.K15[$j].h);$bl=[Math]::Min($bl,$B.K15[$j].l)}
+  $stp=if($sd -gt 0){$bl-0.05}else{$bh+0.05};$rsk2=[Math]::Abs($b0.c-$stp)
+  $SQB=[pscustomobject]@{dir=$sd;t=$b0.t;en=$b0.c;hi=$bh;lo=$bl;stop=$stp;tg=$b0.c+$sd*2*$rsk2;bw=$IND.K15.bw[$i-1]}}
+$sqNow=((Get-SqR $n15) -le 0.15);$bxh=-1e9;$bxl=1e9;for($j=$n15-11;$j -le $n15;$j++){$bxh=[Math]::Max($bxh,$B.K15[$j].h);$bxl=[Math]::Min($bxl,$B.K15[$j].l)}
 $big=Get-Big $B.K15[$n15].t
 $s30=Get-Slow $IND.K30 $n30
 $g60=Get-Slow $IND.K60 $n60;$g120=Get-Slow $IND.K120 $n120;$g240=Get-Slow $IND.K240 $n240
@@ -106,7 +115,8 @@ for($i=$n15-7;$i -le $n15;$i++){$bd=Get-Big $B.K15[$i].t;if($bd -eq 0){continue}
   $rb=$false;for($qq=$i-8;$qq -lt $i;$qq++){if((Get-Big $B.K15[$qq].t) -eq $bd -and (Get-Reb $qq $bd)){$rb=$true;break}};if(-not $rb){continue}
   $ext=$B.K15[$i].c;for($qq=$i-12;$qq -le $i;$qq++){if($bd -lt 0){$ext=[Math]::Max($ext,$B.K15[$qq].h)}else{$ext=[Math]::Min($ext,$B.K15[$qq].l)}}
   $en=$B.K15[$i].c;$rsk=[Math]::Max(0.15,[Math]::Abs($en-($ext-$bd*0.05)))
-  $PS=[pscustomobject]@{dir=$bd;t=$B.K15[$i].t;en=$en;stop=$en-$bd*$rsk;tg=$en+$bd*2*$rsk;ext=$ext}}
+  $PS=[pscustomobject]@{dir=$bd;t=$B.K15[$i].t;en=$en;stop=$en-$bd*$rsk;tg=$en+$bd*2*$rsk;ext=$ext;sq=((Get-SqR $i) -le 0.15)}}
+if($PS -and $SQB -and $SQB.dir -ne $PS.dir -and $SQB.t -ge $PS.t){$PS=$null}  # 收口已反向破局，顺势信号作废
 $rebNow=($big -ne 0) -and (Get-Reb $n15 $big)
 if($big -ne 0){$bigTxt=("{0}头大周期共振（60分、2小时、4小时同为{0}，{1} 起）" -f (DirTxt $big),$B.K15[$bigSince].t.Substring(5,11))}
 else{$bigTxt=("大周期未共振（60分 {0} · 2小时 {1} · 4小时 {2}）" -f (DirTxt $g60),(DirTxt $g120),(DirTxt $g240))}
@@ -271,6 +281,8 @@ $tag=''
 if($isNewPS){$tag+=$(if($PS.dir -lt 0){'【顺势做空信号】'}else{'【顺势做多信号】'})}
 if($isNewBig){$tag+=$(if($big -lt 0){'【大周期共振·空】'}else{'【大周期共振·多】'})}
 if($isNew){$tag+='【新共振】'}
+$isNewSQ=($SQB -and ($null -eq $state -or [string]$state.sqb -ne $SQB.t))
+if($isNewSQ){$tag=$(if($SQB.dir -gt 0){'【收口突破·多】'}else{'【收口突破·空】'})+$tag}
 $title=("{0}白银 {1} {2}{3}% | {4}" -f $tag,(F3 $P),$(if($chg -ge 0){'+'}else{''}),(F2 $pct),$resTxt)
 $sb=New-Object System.Text.StringBuilder
 function L($s){[void]$sb.AppendLine($s)}
@@ -289,8 +301,20 @@ if($big -ne 0){$wd=if($big -lt 0){'反弹'}else{'回调'};$ed=if($big -lt 0){'�
 if($PS){$sn=if($PS.dir -lt 0){'做空'}else{'做多'};$ex=if($PS.dir -lt 0){'反弹高点'}else{'回调低点'}
   L ("- **顺势{0}信号**（{1}，15 分拐点转回大周期方向）：进场 {2} · 止损 {3}（{4} {5} 外）· 2 倍目标 {6}" -f $sn,$PS.t.Substring(5,11),(F3 $PS.en),(F3 $PS.stop),$ex,(F3 $PS.ext),(F3 $PS.tg))
   $pz=if($PS.dir -lt 0){Get-TgtDn $PS.en}else{Get-TgtUp $PS.en};if($pz){L ("- 途中最近的强支撑/压力：{0}（{1}），到这里先减仓" -f (Zone $pz),(($pz.labs|Select-Object -First 2) -join '、'))}
+  if($PS.sq){L '- ⚠ 这个信号出现在 15 分极度收口里（12/11 13:45 就有一次这样被止损），可靠性低：最好等收口破局方向和大周期一致再进'}
   if([Math]::Abs($P-$PS.en) -gt [Math]::Abs($PS.en-$PS.stop)){L '- 现价已离进场点超过 1 倍止损距离，别追，等下一次'}}
 L '- 回测 11/27–12/11：21 次信号，按 2 倍盈亏比 8 胜 13 负（胜率 38%，打平要 33%），略有优势；样本只有两周，配合 ④ 压力位和 ⑦ 订单块使用'
+L ''
+L '**①c 15分布林收口突破**'
+if($SQB){$up=$SQB.dir -gt 0;$vr=Get-VR $SQB.t 15
+  L ("- **收口向{0}突破**（{1}）：带宽缩到 {2}% 后，一根大{3}线收 {4}，突破箱体 {5}–{6}{7}" -f $(if($up){'上'}else{'下'}),$SQB.t.Substring(5,11),(F2 $SQB.bw),$(if($up){'阳'}else{'阴'}),(F3 $SQB.en),(F2 $SQB.lo),(F2 $SQB.hi),$(if([double]::IsNaN($vr)){''}else{'，量比 {0:0.0}' -f $vr}))
+  L ("- 进场 {0} · 止损 {1}（箱体{2}外）· 2 倍目标 {3}" -f (F3 $SQB.en),(F3 $SQB.stop),$(if($up){'下沿'}else{'上沿'}),(F3 $SQB.tg))
+  $qz=if($up){Get-TgtUp $SQB.en}else{Get-TgtDn $SQB.en};if($qz){L ("- 前方最近的强{0}：{1}（{2}），到这里先止盈一部分" -f $(if($up){'压力'}else{'支撑'}),(Zone $qz),(($qz.labs|Select-Object -First 2) -join '、'))}
+  if($big -ne 0 -and $big -ne $SQB.dir){L ("- 方向与大周期（{0}）相反，是反弹单：到压力位止盈，别拿着等反转" -f (DirTxt $big))}elseif($big -eq $SQB.dir){L '- 方向与大周期一致，可以拿得更久'}
+  if(($up -and $P -lt $SQB.hi) -or (-not $up -and $P -gt $SQB.lo)){L ("- 现价 {0} 已回到箱体内，突破存疑；收盘跌破止损就离场" -f (F3 $P))}}
+elseif($sqNow){L ("- 15分正在极度收口（带宽 {0}%），箱体 {1}–{2}。等破局K线：大阳线收上轨之上看多，大阴线收下轨之下看空，箱体里不猜方向" -f (F2 $IND.K15.bw[$n15]),(F2 $bxl),(F2 $bxh))}
+else{L '- 近 2 小时没有收口突破，15 分也没在极度收口'}
+L '- 回测 11/26–12/11：10 次，按 2 倍盈亏比 6 胜 4 负（12/11 14:45 那单就是其中一次）'
 L ''
 L '**② 大势**'
 L ("- 日线：{0}；{1}；MACD {2}" -f $dTrend,$dShort,$(if($DY.dif[$nD] -ge 0){'在零轴上方'}else{'在零轴下方'}))
@@ -338,7 +362,7 @@ L ''
 L '_规则自动生成的技术描述，不构成投资建议。_'
 $body=$sb.ToString()
 [IO.File]::WriteAllText($ReportPath,"# $title`r`n`r`n$body",[Text.UTF8Encoding]::new($true))
-@{res=$res;time=$qt;big=$big;psig=$(if($PS){$PS.t}elseif($state){[string]$state.psig}else{''})}|ConvertTo-Json|Set-Content -Path $StatePath -Encoding UTF8
+@{res=$res;time=$qt;big=$big;sqb=$(if($SQB){$SQB.t}elseif($state){[string]$state.sqb}else{''});psig=$(if($PS){$PS.t}elseif($state){[string]$state.psig}else{''})}|ConvertTo-Json|Set-Content -Path $StatePath -Encoding UTF8
 
 # ---------------- 推送 ----------------
 if($DryRun){Write-Log "DryRun：已生成报告 $title";Write-Output $title;Write-Output $body;exit 0}
